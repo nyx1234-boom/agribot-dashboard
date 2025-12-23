@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AgriBot RTDB Dashboard</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { font-family: 'Inter', sans-serif; background-color: #F0FDF4; }
+        #log-window { max-height: 350px; overflow-y: auto; scroll-behavior: smooth; }
+        .control-button { transition: transform 0.1s, background-color 0.3s; }
+        .control-button:active { transform: scale(0.98); }
+        .animate-pulse { animation: pulse 1s infinite; }
+        @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+        .tab-button { padding: 8px 12px; cursor: pointer; border-bottom: 3px solid transparent; transition: 0.3s; color: #4B5563; }
+        .tab-button.active { border-bottom-color: #059669; font-weight: 700; color: #065F46; }
+        .plant-icon { width: 14px; height: 14px; border-radius: 50%; display: inline-block; margin: 1px; transition: 0.3s; box-shadow: 0 0 2px rgba(0,0,0,0.2); }
+        .status-unscanned { background-color: #D1D5DB; }
+        .status-healthy { background-color: #10B981; }
+        .status-unhealthy { background-color: #EF4444; animation: pulse 1s infinite; }
+    </style>
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getDatabase, ref, onValue, set, query, limitToLast } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-database.js";
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyBBMVrd8uPvjKi9FjuZr_Ze67vlCek2byE",
+            authDomain: "agribot-af3c2.firebaseapp.com",
+            projectId: "agribot-af3c2",
+            databaseURL: "https://agribot-af3c2-default-rtdb.firebaseio.com", 
+            appId: "1:276444168806:web:48ba286be03fdc683be3a7"
+        };
+        
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getDatabase(app); 
+        
+        let fieldStatus = {}; 
+        let lastStatus = "";
+        let isMuted = true;
+        let audioCtx = null;
+        let alarmLoopInterval = null;
+
+        function initAudio() {
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            isMuted = !isMuted;
+            const btn = document.getElementById('audio-toggle');
+            btn.innerHTML = isMuted ? '🔇 Audio Off' : '🔊 Audio On';
+            btn.className = isMuted ? "bg-emerald-700/50 px-4 py-1 rounded-full text-xs font-bold border border-white/20 transition-all hover:bg-emerald-600" : "bg-white text-emerald-800 px-4 py-1 rounded-full text-xs font-bold shadow-lg";
+            if (isMuted) stopDashboardAudio();
+        }
+
+        function playTone(freq, duration, type = 'sine', volume = 0.1) {
+            if (isMuted || !audioCtx) return;
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = type;
+            osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+            gain.gain.setValueAtTime(volume, audioCtx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + duration);
+            osc.connect(gain); gain.connect(audioCtx.destination);
+            osc.start(); osc.stop(audioCtx.currentTime + duration);
+        }
+
+        const audioAlerts = {
+            disease: () => { playTone(880, 0.6, 'sawtooth', 0.1); setTimeout(() => playTone(440, 0.6, 'sawtooth', 0.1), 200); },
+            obstacle: () => { for(let i=0; i<4; i++) setTimeout(() => playTone(1200, 0.08, 'square', 0.05), i*120); },
+            rowTurn: () => { playTone(660, 0.1, 'sine', 0.1); setTimeout(() => playTone(880, 0.2, 'sine', 0.1), 150); },
+            buttonClick: () => { playTone(1000, 0.05, 'sine', 0.05); }
+        };
+
+        function startAlarmLoop(type) {
+            stopDashboardAudio();
+            const trigger = () => { 
+                if (type === 'disease') audioAlerts.disease(); 
+                if (type === 'obstacle') audioAlerts.obstacle(); 
+                if (type === 'turn') audioAlerts.rowTurn();
+            };
+            trigger();
+            alarmLoopInterval = setInterval(trigger, 4000); 
+        }
+
+        function stopDashboardAudio() {
+            if (alarmLoopInterval) { clearInterval(alarmLoopInterval); alarmLoopInterval = null; }
+        }
+
+        async function init() {
+            await signInAnonymously(auth);
+            startRealtimeListeners();
+            showTab('tab-live-control');
+        }
+
+        function startRealtimeListeners() {
+            onValue(ref(db, 'latest_status'), (snapshot) => {
+                const data = snapshot.val(); if (!data) return;
+                const currentStatus = data.status || "IDLE";
+
+                if (currentStatus !== lastStatus || data.unhealthy) {
+                    if (currentStatus.includes("OBSTACLE")) startAlarmLoop('obstacle');
+                    else if (currentStatus === "WAITING_FOR_TURN") startAlarmLoop('turn'); 
+                    else if (data.unhealthy) startAlarmLoop('disease');
+                    else stopDashboardAudio();
+                }
+
+                lastStatus = currentStatus;
+                updateUIWithStatus(data);
+                updateFieldMapData(data);
+                calculateHealthSummary();
+                if (data.R !== undefined) updateBars(data.R, data.G, data.B);
+            });
+
+            onValue(ref(db, 'config'), (snapshot) => {
+                const c = snapshot.val();
+                if (c) { 
+                    const mapDimsEl = document.getElementById('map-dims');
+                    if (mapDimsEl) mapDimsEl.textContent = `(${c.maxRows}x${c.plantsPerRow})`;
+                    document.getElementById('max-rows').value = c.maxRows;
+                    document.getElementById('plants-per-row').value = c.plantsPerRow;
+                    document.getElementById('dist').value = c.plantDistanceMs;
+                    renderFieldMap(c.maxRows, c.plantsPerRow); 
+                }
+            });
+
+            const historyQuery = query(ref(db, 'disease_history'), limitToLast(15));
+            onValue(historyQuery, (snapshot) => {
+                let html = "";
+                snapshot.forEach(child => {
+                    const val = child.val();
+                    html = `<div class="text-[11px] p-1.5 border-b border-red-100 font-mono"><span class="text-red-600 font-bold">[ALERT]</span> ${val.location}</div>` + html;
+                });
+                document.getElementById('disease-log').innerHTML = html || "No history.";
+            });
+        }
+
+        function renderFieldMap(rows, plants) {
+            const container = document.getElementById('field-map-container');
+            let html = '';
+            for (let r = 1; r <= rows; r++) {
+                html += `<div class="flex items-center text-xs mb-1"><span class="w-8 font-bold text-emerald-800">R${r}</span><div class="flex flex-wrap bg-white p-1 rounded border border-emerald-100 shadow-sm">`;
+                for (let p = 1; p <= plants; p++) {
+                    const key = `${r}-${p}`;
+                    let statusClass = fieldStatus[key] === 'unhealthy' ? 'status-unhealthy' : (fieldStatus[key] === 'healthy' ? 'status-healthy' : 'status-unscanned');
+                    html += `<span id="plant-${key}" class="plant-icon ${statusClass}"></span>`;
+                }
+                html += `</div></div>`;
+            }
+            container.innerHTML = html;
+        }
+
+        function updateFieldMapData(data) {
+            if (data.location && data.location.includes('Row:')) {
+                const match = data.location.match(/Row:(\d+),Plant:(\d+)/);
+                if (match) {
+                    const key = `${match[1]}-${match[2]}`;
+                    fieldStatus[key] = data.unhealthy ? 'unhealthy' : 'healthy';
+                    const el = document.getElementById(`plant-${key}`);
+                    if (el) el.className = `plant-icon ${fieldStatus[key] === 'unhealthy' ? 'status-unhealthy' : 'status-healthy'}`;
+                }
+            }
+        }
+
+        function calculateHealthSummary() {
+            let total = 0, healthy = 0, unhealthy = 0;
+            Object.values(fieldStatus).forEach(s => { total++; if (s === 'healthy') healthy++; else if (s === 'unhealthy') unhealthy++; });
+            document.getElementById('summary-total').textContent = total;
+            document.getElementById('summary-healthy').textContent = healthy;
+            document.getElementById('summary-unhealthy').textContent = unhealthy;
+        }
+
+        function updateUIWithStatus(data) {
+            const currentStatus = data.status || "IDLE";
+            document.getElementById('monitor-status').textContent = currentStatus;
+            document.getElementById('scan-location').textContent = data.location || "N/A";
+            const hb = document.getElementById('monitor-health'), nrb = document.getElementById('btn-manual-next');
+            
+            if (currentStatus.includes("OBSTACLE")) {
+                hb.textContent = "🛑 OBSTACLE DETECTED"; 
+                hb.className = "text-white bg-black font-black p-2 rounded animate-pulse border-2 border-red-500 shadow-xl"; 
+                nrb.textContent = "🚜 RESUME AFTER OBSTACLE";
+                nrb.classList.remove('hidden'); 
+            } else if (currentStatus === "WAITING_FOR_TURN") { 
+                hb.textContent = "✋ CHANGE ROW NOW"; 
+                hb.className = "text-emerald-900 bg-yellow-400 font-black p-2 rounded animate-pulse shadow-md"; 
+                nrb.textContent = "🚜 START NEXT ROW";
+                nrb.classList.remove('hidden'); 
+            } else if (currentStatus === "TESTING MOTORS") {
+                hb.textContent = "🤖 MOTOR TEST ACTIVE"; 
+                hb.className = "text-white bg-blue-600 font-black p-2 rounded animate-pulse shadow-md";
+                nrb.classList.add('hidden');
+            } else if (data.unhealthy) {
+                hb.textContent = "🚨 DISEASE DETECTED"; 
+                hb.className = "text-white bg-red-600 font-black p-2 rounded animate-bounce shadow-md"; 
+                nrb.classList.add('hidden'); 
+            } else {
+                hb.textContent = "✅ MISSION ACTIVE"; 
+                hb.className = "text-emerald-700 font-bold p-2"; 
+                nrb.classList.add('hidden'); 
+            }
+        }
+
+        window.sendCommand = async (cmd) => {
+            if (!isMuted) audioAlerts.buttonClick(); 
+            log(`Cmd: ${cmd}`, 'info');
+            if (cmd === 'next_row') stopDashboardAudio(); 
+            await set(ref(db, 'command'), cmd);
+        };
+
+        window.updateModeSettings = () => {
+            const mode = document.getElementById('sys-mode').value;
+            const r = document.getElementById('max-rows'), p = document.getElementById('plants-per-row'), d = document.getElementById('dist');
+            if (mode === 'demo') { r.value = 3; p.value = 3; d.value = 800; }
+            else if (mode === 'farm') { r.value = 10; p.value = 20; d.value = 1500; }
+            else if (mode === 'dense') { r.value = 15; p.value = 30; d.value = 1000; }
+        };
+
+        window.saveConfig = async () => {
+            const config = { 
+                maxRows: parseInt(document.getElementById('max-rows').value), 
+                plantsPerRow: parseInt(document.getElementById('plants-per-row').value), 
+                plantDistanceMs: parseInt(document.getElementById('dist').value) 
+            };
+            await set(ref(db, 'config'), config);
+            log("Config saved.", "success");
+        };
+
+        function log(message, type) {
+            const el = document.createElement('p');
+            el.className = type === 'success' ? 'text-emerald-400 font-bold' : (type === 'error' ? 'text-red-400 font-bold' : (type === 'warn' ? 'text-orange-400' : 'text-emerald-200'));
+            el.innerHTML = `<span class="text-[10px] opacity-50">[${new Date().toLocaleTimeString()}]</span> ${message}`;
+            document.getElementById('log-window').prepend(el);
+        }
+
+        window.showTab = (id) => {
+            document.querySelectorAll('.tab-content').forEach(c => c.style.display = 'none');
+            document.querySelectorAll('.tab-button').forEach(b => b.classList.remove('active'));
+            document.getElementById(id).style.display = 'block';
+            document.querySelector(`[onclick="showTab('${id}')"]`).classList.add('active');
+        };
+
+        function updateBars(r, g, b) {
+            const max = 30000;
+            document.getElementById('bar-r').style.width = Math.min(100, (r/max)*100) + "%";
+            document.getElementById('bar-g').style.width = Math.min(100, (g/max)*100) + "%";
+            document.getElementById('bar-b').style.width = Math.min(100, (b/max)*100) + "%";
+        }
+
+        window.initAudio = initAudio;
+        window.clearDiseaseHistory = async () => { if(confirm("Clear Records?")) await set(ref(db, 'disease_history'), null); };
+        window.resetMap = () => { if(confirm("Reset Map?")) { fieldStatus = {}; location.reload(); } };
+        window.onload = init;
+    </script>
+</head>
+<body class="p-2 sm:p-4 text-sm">
+    <div class="max-w-5xl mx-auto space-y-4">
+        <header class="bg-emerald-800 text-white p-5 rounded-2xl shadow-lg border-b-4 border-emerald-600 flex justify-between items-center">
+            <div>
+                <h1 class="text-xl font-black italic">🌱 AgriBot Cloud Dashboard</h1>
+                <p class="text-[10px] text-emerald-100 uppercase font-bold opacity-80 tracking-widest">✅ SYSTEM READY</p>
+            </div>
+            <button onclick="initAudio()" id="audio-toggle" class="bg-emerald-700/50 px-4 py-1 rounded-full text-xs font-bold border border-white/20 transition-all hover:bg-emerald-600">🔇 Audio Off</button>
+        </header>
+
+        <button id="btn-manual-next" onclick="sendCommand('next_row')" class="hidden w-full bg-orange-500 text-white p-6 rounded-2xl font-black text-xl shadow-xl border-b-4 border-orange-700 animate-pulse active:translate-y-1">
+            🚜 CLICK TO START NEXT ROW
+        </button>
+
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <div class="space-y-4">
+                <div class="bg-white p-5 rounded-2xl shadow-sm border border-emerald-100 text-center">
+                    <div id="monitor-health" class="text-sm font-bold p-2 rounded mb-3 border border-emerald-50">Connecting...</div>
+                    <div class="space-y-2 text-xs">
+                        <div class="flex justify-between border-b pb-1"><span>Location:</span><span id="scan-location" class="font-bold text-emerald-900">N/A</span></div>
+                        <div class="flex justify-between border-b pb-1"><span>Status:</span><span id="monitor-status" class="font-bold uppercase italic text-emerald-900 text-[10px]">IDLE</span></div>
+                    </div>
+                </div>
+
+                <div class="bg-white p-5 rounded-2xl shadow-sm border border-emerald-100">
+                    <div class="grid grid-cols-2 gap-2 mb-4">
+                        <button onclick="sendCommand('start_patrol')" class="bg-emerald-600 text-white p-2 rounded-lg font-bold shadow hover:bg-emerald-700">🚀 START</button>
+                        <button onclick="sendCommand('stop')" class="bg-red-500 text-white p-2 rounded-lg font-bold shadow hover:bg-red-600">🛑 STOP</button>
+                    </div>
+                    <button onclick="sendCommand('buzzer_off')" class="w-full bg-yellow-500 text-emerald-950 p-2 rounded-lg font-black text-sm mb-4 shadow hover:bg-yellow-400">🔇 SILENCE BUZZER</button>
+                    <div class="flex justify-center pt-2">
+                        <div class="grid grid-cols-3 gap-1">
+                            <span></span><button onclick="sendCommand('move_forward')" class="bg-gray-100 p-2 rounded font-bold hover:bg-emerald-50">▲</button><span></span>
+                            <button onclick="sendCommand('turn_left')" class="bg-gray-100 p-2 rounded font-bold hover:bg-emerald-50">◀</button>
+                            <button onclick="sendCommand('stop')" class="bg-gray-200 p-2 rounded font-bold text-red-600 font-black shadow-md">■</button>
+                            <button onclick="sendCommand('turn_right')" class="bg-gray-100 p-2 rounded font-bold hover:bg-emerald-50">▶</button>
+                            <span></span><button onclick="sendCommand('move_backward')" class="bg-gray-100 p-2 rounded font-bold hover:bg-emerald-50">▼</button><span></span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="lg:col-span-2 space-y-4">
+                <nav class="bg-white p-1 rounded-xl shadow-sm flex border border-emerald-50 overflow-hidden font-bold">
+                    <button class="tab-button active flex-1" onclick="showTab('tab-live-control')">Live View</button>
+                    <button class="tab-button flex-1" onclick="showTab('tab-configuration')">Setup</button>
+                    <button class="tab-button flex-1" onclick="showTab('tab-farm-notes')">History</button>
+                    <button class="tab-button flex-1" onclick="showTab('tab-sensor-data')">Spectral</button>
+                </nav>
+
+                <div id="tab-live-control" class="tab-content space-y-4">
+                    <div class="bg-white p-4 rounded-2xl shadow-sm border border-emerald-100">
+                        <h3 class="text-xs font-black text-emerald-900 uppercase mb-3 flex justify-between"><span>Field Map</span><span id="map-dims">(3x3)</span></h3>
+                        <div id="field-map-container" class="max-h-56 overflow-y-auto bg-emerald-50/30 p-2 rounded-xl border border-dashed border-emerald-200"></div>
+                        <div class="flex space-x-4 mt-3 text-[9px] font-bold text-gray-400 uppercase items-center">
+                            <div><span class="plant-icon status-unscanned mr-1 scale-75"></span> Empty</div>
+                            <div><span class="plant-icon status-healthy mr-1 scale-75"></span> Healthy</div>
+                            <div><span class="plant-icon status-unhealthy mr-1 scale-75"></span> Alert</div>
+                            <button onclick="resetMap()" class="ml-auto underline text-emerald-600">Reset Dashboard</button>
+                        </div>
+                    </div>
+                    <div class="bg-emerald-900 rounded-2xl aspect-video border-4 border-emerald-800 shadow-2xl overflow-hidden relative">
+                        <img src="http://10.227.9.157:8080/stream" class="w-full h-full object-cover" onerror="this.src='https://placehold.co/800x450/064e3b/ffffff?text=STREAM+OFFLINE'">
+                    </div>
+                </div>
+
+                <div id="tab-configuration" class="tab-content bg-white p-6 rounded-2xl shadow-sm border border-emerald-100 hidden space-y-6">
+                    <div>
+                        <h3 class="text-lg font-bold text-emerald-900 border-b pb-2 uppercase tracking-wide italic">🚜 Robot Setup</h3>
+                        <div class="space-y-4 mt-4">
+                            <select id="sys-mode" onchange="updateModeSettings()" class="w-full p-3 border rounded bg-emerald-50 font-bold text-emerald-900 outline-none border-emerald-200">
+                                <option value="demo" selected>Demo Mode (3x3 Grid)</option>
+                                <option value="farm">Standard Field (10x20 Grid)</option>
+                                <option value="dense">Dense Field (15x30 Grid)</option>
+                            </select>
+                            <div class="grid grid-cols-2 gap-4">
+                                <div><label class="text-[10px] font-bold uppercase text-gray-400">Total Rows</label><input id="max-rows" type="number" value="3" class="w-full p-2 border rounded border-emerald-100"></div>
+                                <div><label class="text-[10px] font-bold uppercase text-gray-400">Plants/Row</label><input id="plants-per-row" type="number" value="3" class="w-full p-2 border rounded border-emerald-100"></div>
+                            </div>
+                            <label class="text-[10px] font-bold uppercase text-gray-400">Move Time (ms)</label><input id="dist" type="number" value="800" class="w-full p-2 border rounded border-emerald-100">
+                            <button onclick="saveConfig()" class="w-full bg-emerald-800 text-white p-3 rounded-xl font-black shadow-lg hover:bg-black transition-all">💾 SAVE SETTINGS TO CLOUD</button>
+                        </div>
+                    </div>
+
+                    <!-- Motor Balance Test Section -->
+                    <div class="bg-gray-50 p-4 rounded-xl border border-gray-200">
+                        <h3 class="text-xs font-black text-gray-500 uppercase mb-2">🔧 Motor Diagnostics</h3>
+                        <div class="text-[10px] space-y-2 mb-4">
+                            <p class="text-emerald-700 font-bold">1. Click "Run Test" to drive robot for 3 seconds.</p>
+                            <p class="text-orange-600 font-bold">2. If it moves LEFT: Decrease RIGHT_MOTOR_ADJUST in C++.</p>
+                            <p class="text-blue-600 font-bold">3. If it moves RIGHT: Decrease LEFT_MOTOR_ADJUST in C++.</p>
+                        </div>
+                        <button onclick="sendCommand('motor_test')" class="w-full bg-blue-600 text-white p-3 rounded-xl font-black shadow-md hover:bg-blue-700 transition-all">⚙️ RUN BALANCE TEST</button>
+                    </div>
+                </div>
+
+                <div id="tab-farm-notes" class="tab-content space-y-4 hidden">
+                    <div class="grid grid-cols-3 gap-3">
+                        <div class="bg-white p-3 rounded-xl border text-center border-emerald-50 shadow-sm"><p class="text-[10px] font-bold text-gray-500 uppercase">Total</p><p id="summary-total" class="text-xl font-black text-emerald-800">0</p></div>
+                        <div class="bg-white p-3 rounded-xl border text-center border-emerald-50 shadow-sm"><p class="text-[10px] font-bold text-gray-500 uppercase">Healthy</p><p id="summary-healthy" class="text-xl font-black text-emerald-600">0</p></div>
+                        <div class="bg-white p-3 rounded-xl border text-center border-emerald-50 shadow-sm"><p class="text-[10px] font-bold text-gray-500 uppercase">Alerts</p><p id="summary-unhealthy" class="text-xl font-black text-red-600">0</p></div>
+                    </div>
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div class="bg-white p-4 rounded-2xl border h-[400px] flex flex-col shadow-sm border-emerald-100 overflow-hidden">
+                            <h3 class="text-xs font-black text-red-800 border-b pb-1 mb-2 flex justify-between uppercase italic">Disease History <button onclick="clearDiseaseHistory()" class="underline text-[9px] text-gray-400 font-normal">Clear</button></h3>
+                            <div id="disease-log" class="flex-1 overflow-y-auto font-mono text-[11px] leading-tight space-y-1">Waiting...</div>
+                        </div>
+                        <div class="bg-emerald-950 p-4 rounded-2xl h-[400px] flex flex-col shadow-inner border border-emerald-800 overflow-hidden">
+                            <h3 class="text-xs font-black text-emerald-400 border-b border-emerald-900 pb-1 mb-2 flex justify-between items-center uppercase italic">
+                                <span>Activity Stream</span>
+                                <button onclick="document.getElementById('log-window').innerHTML=''" class="text-[9px] underline opacity-50 hover:opacity-100 font-normal lowercase">clear</button>
+                            </h3>
+                            <div id="log-window" class="flex-1 overflow-y-auto font-mono text-emerald-100 text-[10px] leading-relaxed">System monitoring...</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="tab-sensor-data" class="tab-content hidden">
+                    <div class="bg-white p-8 rounded-3xl shadow-sm border border-emerald-100">
+                        <h3 class="text-sm font-black text-emerald-900 text-center uppercase tracking-widest border-b pb-2 mb-6 border-emerald-50 italic">Live Spectral Data</h3>
+                        <div class="space-y-6">
+                            <div><div class="flex justify-between mb-1 text-[10px] font-bold text-red-600 uppercase"><span>RED FREQUENCY</span><span id="r-freq">0</span> Hz</div><div class="w-full bg-gray-100 rounded-full h-2 overflow-hidden shadow-inner"><div id="bar-r" class="bg-red-500 h-full transition-all duration-500"></div></div></div>
+                            <div><div class="flex justify-between mb-1 text-[10px] font-bold text-emerald-600 uppercase"><span>GREEN FREQUENCY</span><span id="g-freq">0</span> Hz</div><div class="w-full bg-gray-100 rounded-full h-2 overflow-hidden shadow-inner"><div id="bar-g" class="bg-emerald-500 h-full transition-all duration-500"></div></div></div>
+                            <div><div class="flex justify-between mb-1 text-[10px] font-bold text-blue-600 uppercase"><span>BLUE FREQUENCY</span><span id="b-freq">0</span> Hz</div><div class="w-full bg-gray-100 rounded-full h-2 overflow-hidden shadow-inner"><div id="bar-b" class="bg-blue-500 h-full transition-all duration-500"></div></div></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
